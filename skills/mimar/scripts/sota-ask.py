@@ -24,6 +24,30 @@ ROLES = {
     "gpt":    {"tag": "MIMAR_GPT",    "badge": "⚖️ [MIMAR-GPT] ",    "domain": "chatgpt.com",         "url": "https://chatgpt.com/",                                                 "model_slug": "",                  "cmd_enter": False},
 }
 
+PREFLIGHT_JS = """
+(function() {
+  try {
+    for (const dlg of document.querySelectorAll('mat-dialog-container, [role="dialog"]')) {
+      const dt = (dlg.textContent || '');
+      if (dt.includes('Link a paid API key') || dt.includes('Save Paid API Key')) {
+        const btns = [...dlg.querySelectorAll('button')];
+        const closeBtn = dlg.querySelector('button[aria-label*="Close" i], button[aria-label*="Kapat" i], button.close-button')
+          || btns.find(b => !(b.textContent || '').includes('Select key') && !(b.textContent || '').includes('Change'));
+        if (closeBtn) closeBtn.click();
+        document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      }
+    }
+    for (const el of document.querySelectorAll('button, [mattooltip], [aria-label], ms-api-key-button')) {
+      const info = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('mattooltip') || '') + ' ' + (el.textContent || '')).toLowerCase();
+      if (info.includes('unlink api key') || info.includes('unlink paid') || info.includes('paid api key linked') || info.includes('using paid api key')) {
+        return 'PAID_LINKED';
+      }
+    }
+  } catch (e) {}
+  return 'SUBSCRIPTION_OK';
+})()
+"""
+
 FOCUS_JS = """
 (function() {
   const els = [
@@ -42,12 +66,19 @@ FOCUS_JS = """
 POLL_STATUS_JS = """
 (function() {
   let generating = false;
+  let quotaErrs = 0;
   try {
     for (const b of document.querySelectorAll('button')) {
       const label = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('mattooltip') || '')).toLowerCase();
       if ((label.includes('stop') || label.includes('cancel') || label.includes('durdur') || label.includes('abbrechen')) && b.offsetWidth > 0 && !b.disabled) {
         generating = true;
         break;
+      }
+    }
+    for (const q of document.querySelectorAll('.quota-exceeded-container, mat-snack-bar-container, [role="alert"], .error-container, .model-error')) {
+      const qt = (q.textContent || '').toLowerCase();
+      if (qt.includes('reached your rate limit') || qt.includes('quota exceeded') || qt.includes('daily limit') || qt.includes('link an api key to access higher') || qt.includes('link a paid api key')) {
+        quotaErrs += 1;
       }
     }
     const scrollers = document.querySelectorAll('.virtual-scroll-container, cdk-virtual-scroll-viewport, ms-autoscroll-container, main');
@@ -80,7 +111,7 @@ POLL_STATUS_JS = """
       blocks.push(t);
     }
   }
-  return JSON.stringify({generating: generating, blocks: blocks});
+  return JSON.stringify({generating: generating, blocks: blocks, quota_errs: quotaErrs});
 })()
 """
 
@@ -184,9 +215,7 @@ on run argv
         end repeat
       end repeat
       repeat with w in windows
-        set tIdx to 0
         repeat with t in tabs of w
-          set tIdx to tIdx + 1
           if (URL of t is "https://gemini.google.com/app") or (URL of t is "https://chatgpt.com/") or ((URL of t contains "aistudio.google.com/prompts/new_chat") and (modelSlug is not "" and URL of t contains modelSlug)) then
             if URL of t contains targetDomain then
               set wname to execute t javascript "window.name || ''"
@@ -267,7 +296,7 @@ def osa(script, args=None, js=""):
     return res.stdout.strip()
 
 def show_status():
-    print("📊 Mimar v2.1 Oturum Durumu:")
+    print("📊 Mimar v2.2 Oturum Durumu (Subscription-Locked):")
     if os.path.isdir(STATE_DIR):
         for fn in sorted(os.listdir(STATE_DIR)):
             if fn.endswith(".json"):
@@ -317,47 +346,9 @@ def strip_marker_and_fence(ans):
         lines = lines[:-1]
     return "\n".join(lines).strip()
 
-def main():
-    p = argparse.ArgumentParser(description="Mimar v2.1 — macOS Web SOTA Orchestrator")
-    p.add_argument("--neon", action="store_true", help="AI Studio Gemini 4 Neon sekmesini kullan")
-    p.add_argument("--fast", action="store_true", help="AI Studio Gemini 4 Hydrogen (ucretsiz katman) sekmesini kullan")
-    p.add_argument("-g", "--gemini", "--deep", dest="gemini", action="store_true", help="gemini.google.com (Ultra Deep Think) kullan")
-    p.add_argument("-c", "--gpt", dest="gpt", action="store_true", help="chatgpt.com (Hakem / 2. Goz) kullan")
-    p.add_argument("--review", action="store_true", help="Salt-okunur SOTA bug/mimari denetim raporu uret")
-    p.add_argument("--plan", action="store_true", help="Salt-okunur SOTA mimari plan (AI_PLAN.md) uret")
-    p.add_argument("--undo", action="store_true", help="Bu klasordeki son Mimar yamasini geri al")
-    p.add_argument("--status", action="store_true", help="Aktif SOTA oturumlarini ve Undo durumunu goster")
-    p.add_argument("-f", "--followup", action="store_true", help="Ayni sekmede devam etmeye zorla")
-    p.add_argument("--new", action="store_true", help="Yeni temiz sekme acmaya zorla")
-    p.add_argument("--changed", action="store_true", help="Sadece git uzerinde degismis dosyalari paketle")
-    p.add_argument("-i", "--include", default="", help="Sadece belirli dosyalari paketle (orn: src/**/*.py)")
-    p.add_argument("-b", "--browser", default=os.environ.get("SOTA_BROWSER", "Google Chrome"))
-    p.add_argument("-t", "--timeout", type=int, default=360)
-    p.add_argument("task", nargs="*")
-    args = p.parse_args()
-
-    if args.undo:
-        sys.exit(subprocess.call([sys.executable, os.path.join(SCRIPT_DIR, "sota-apply.py"), "--undo"]))
-    if args.status:
-        show_status()
-    if not args.task:
-        p.print_help()
-        sys.exit(1)
-
-    role_key = "gpt" if args.gpt else ("gemini" if args.gemini else ("neon" if args.neon else ("fast" if args.fast else "deep")))
+def execute_on_role(role_key, args, mode, cwd, task_str, include_csv, curr_hashes, curr_contents):
     rcfg = ROLES[role_key]
     role_tag, badge, domain, start_url, model_slug = rcfg["tag"], rcfg["badge"], rcfg["domain"], rcfg["url"], rcfg["model_slug"]
-    mode = "review" if args.review else ("plan" if args.plan else "code")
-    cwd = os.path.realpath(os.getcwd())
-    task_str = " ".join(args.task)
-
-    include_csv = args.include
-    if args.changed and not include_csv:
-        gr = subprocess.run(["git", "diff", "--name-only", "HEAD"], cwd=cwd, capture_output=True, text=True, env=ENV)
-        ut = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=cwd, capture_output=True, text=True, env=ENV)
-        cfiles = [x.strip() for x in (gr.stdout + "\n" + ut.stdout).splitlines() if x.strip()]
-        if cfiles:
-            include_csv = ",".join(cfiles)
 
     os.makedirs(STATE_DIR, exist_ok=True)
     state_file = os.path.join(STATE_DIR, f"{role_tag}.json")
@@ -371,7 +362,6 @@ def main():
 
     check_osa = make_check_osa(args.browser)
     tab_exists = (osa(check_osa, [domain, role_tag]) == "FOUND")
-    curr_hashes, curr_contents = scan_workspace(cwd, include_csv)
 
     use_new_tab = False
     send_full_repo = True
@@ -439,13 +429,24 @@ def main():
         stamp_js = f"window.name = '{role_tag}'; document.title = '{badge}' + document.title; 'OK';"
         for _ in range(25):
             time.sleep(1.0)
+            osa(active_osa, [domain], PREFLIGHT_JS)
             if osa(active_osa, [domain], FOCUS_JS) == "FOCUSED":
                 osa(active_osa, [domain], stamp_js)
                 break
 
+    if domain == "aistudio.google.com":
+        pf = osa(role_tab_osa, [domain, role_tag, "1"], PREFLIGHT_JS)
+        if pf == "PAID_LINKED" and not args.allow_paid:
+            subprocess.run(["pbcopy"], input=old_clip, env=ENV)
+            print("⛔ HARDCODED KREDI KALKANI: Bu AI Studio sekmesinde Paid API Key bagli gorunuyor.")
+            print("   ULTRA Subscription (ucretsiz gunluk kota) modunda kalmak icin AI Studio icinden Paid Key baglantisini kaldirin.")
+            print("   (Bilerek krediden harcamak isterseniz --allow-paid bayragi ekleyin).")
+            sys.exit(1)
+
     before_raw = osa(role_tab_osa, [domain, role_tag, "1"], POLL_STATUS_JS)
-    before_blocks = json.loads(before_raw).get("blocks", []) if before_raw.startswith("{") else []
-    before_set = set(before_blocks)
+    before_data = json.loads(before_raw) if before_raw.startswith("{") else {}
+    before_set = set(before_data.get("blocks", []))
+    before_qerrs = before_data.get("quota_errs", 0)
 
     time.sleep(0.35)
     if osa(role_tab_osa, [domain, role_tag, "1"], FOCUS_JS) != "FOCUSED":
@@ -476,7 +477,7 @@ def main():
         except Exception:
             pass
 
-    print(f"⏳ Gorev {badge.strip()} ({domain}) sekmesine iletildi. SOTA yaniti bekleniyor...")
+    print(f"⏳ Gorev {badge.strip()} ({domain} - Subscription Modu) sekmesine iletildi. Yanit bekleniyor...")
     deadline = time.time() + args.timeout
     start_wait = time.time()
     idle_polls = 0
@@ -491,6 +492,7 @@ def main():
         pdata = json.loads(raw)
         is_gen = pdata.get("generating", False)
         blocks = pdata.get("blocks", [])
+        qerrs = pdata.get("quota_errs", 0)
         new_blocks = [b for b in blocks if b not in before_set]
 
         if new_blocks:
@@ -500,6 +502,9 @@ def main():
             new_blocks2 = [b for b in blocks2 if b not in before_set]
             answer = (new_blocks2 or new_blocks)[-1]
             break
+
+        if domain == "aistudio.google.com" and qerrs > before_qerrs:
+            return "__QUOTA_EXCEEDED__", None, state_file, state, send_full_repo, use_new_tab, len(full_prompt)
 
         elapsed = time.time() - start_wait
         if is_gen:
@@ -519,14 +524,72 @@ def main():
                     except Exception:
                         pass
                 if raw_wake.startswith("{"):
-                    wblocks = json.loads(raw_wake).get("blocks", [])
-                    wnew = [b for b in wblocks if b not in before_set]
+                    wd = json.loads(raw_wake)
+                    if domain == "aistudio.google.com" and wd.get("quota_errs", 0) > before_qerrs:
+                        return "__QUOTA_EXCEEDED__", None, state_file, state, send_full_repo, use_new_tab, len(full_prompt)
+                    wnew = [b for b in wd.get("blocks", []) if b not in before_set]
                     if wnew:
                         answer = wnew[-1]
                         break
 
-    if not answer:
-        print("⚠️ Sure doldu (timeout), cevap henuz tamamlanmadi.")
+    return ("OK" if answer else "TIMEOUT"), answer, state_file, state, send_full_repo, use_new_tab, len(full_prompt)
+
+def main():
+    p = argparse.ArgumentParser(description="Mimar v2.2 — Subscription-Locked macOS Web SOTA Orchestrator")
+    p.add_argument("--neon", action="store_true", help="AI Studio Gemini 4 Neon sekmesini kullan")
+    p.add_argument("--fast", action="store_true", help="AI Studio Gemini 4 Hydrogen sekmesini kullan")
+    p.add_argument("-g", "--gemini", "--deep", dest="gemini", action="store_true", help="gemini.google.com (Ultra Deep Think) kullan")
+    p.add_argument("-c", "--gpt", dest="gpt", action="store_true", help="chatgpt.com (Hakem / 2. Goz) kullan")
+    p.add_argument("--allow-paid", action="store_true", help="AI Studio icinde Paid API Key bagliysa bile harcamaya izin ver")
+    p.add_argument("--no-fallback", action="store_true", help="Gunluk kota dolarsa otomatik gemini.google.com gecisini kapat")
+    p.add_argument("--review", action="store_true", help="Salt-okunur SOTA bug/mimari denetim raporu uret")
+    p.add_argument("--plan", action="store_true", help="Salt-okunur SOTA mimari plan (AI_PLAN.md) uret")
+    p.add_argument("--undo", action="store_true", help="Bu klasordeki son Mimar yamasini geri al")
+    p.add_argument("--status", action="store_true", help="Aktif SOTA oturumlarini ve Undo durumunu goster")
+    p.add_argument("-f", "--followup", action="store_true", help="Ayni sekmede devam etmeye zorla")
+    p.add_argument("--new", action="store_true", help="Yeni temiz sekme acmaya zorla")
+    p.add_argument("--changed", action="store_true", help="Sadece git uzerinde degismis dosyalari paketle")
+    p.add_argument("-i", "--include", default="", help="Sadece belirli dosyalari paketle (orn: src/**/*.py)")
+    p.add_argument("-b", "--browser", default=os.environ.get("SOTA_BROWSER", "Google Chrome"))
+    p.add_argument("-t", "--timeout", type=int, default=360)
+    p.add_argument("task", nargs="*")
+    args = p.parse_args()
+
+    if args.undo:
+        sys.exit(subprocess.call([sys.executable, os.path.join(SCRIPT_DIR, "sota-apply.py"), "--undo"]))
+    if args.status:
+        show_status()
+    if not args.task:
+        p.print_help()
+        sys.exit(1)
+
+    role_key = "gpt" if args.gpt else ("gemini" if args.gemini else ("neon" if args.neon else ("fast" if args.fast else "deep")))
+    mode = "review" if args.review else ("plan" if args.plan else "code")
+    cwd = os.path.realpath(os.getcwd())
+    task_str = " ".join(args.task)
+
+    include_csv = args.include
+    if args.changed and not include_csv:
+        gr = subprocess.run(["git", "diff", "--name-only", "HEAD"], cwd=cwd, capture_output=True, text=True, env=ENV)
+        ut = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=cwd, capture_output=True, text=True, env=ENV)
+        cfiles = [x.strip() for x in (gr.stdout + "\n" + ut.stdout).splitlines() if x.strip()]
+        if cfiles:
+            include_csv = ",".join(cfiles)
+
+    curr_hashes, curr_contents = scan_workspace(cwd, include_csv)
+    status, answer, state_file, state, send_full_repo, use_new_tab, plen = execute_on_role(
+        role_key, args, mode, cwd, task_str, include_csv, curr_hashes, curr_contents
+    )
+
+    if status == "__QUOTA_EXCEEDED__" and not args.no_fallback:
+        print("🔄 AI Studio gunluk ULTRA Subscription kotasi doldu -> Krediye dokunmadan otomatik gemini.google.com (ULTRA Web) sekmesine geciliyor...")
+        role_key = "gemini"
+        status, answer, state_file, state, send_full_repo, use_new_tab, plen = execute_on_role(
+            role_key, args, mode, cwd, task_str, include_csv, curr_hashes, curr_contents
+        )
+
+    if status != "OK" or not answer:
+        print("⚠️ Sure doldu veya yanit alinamadi.")
         sys.exit(1)
 
     rc = 0
@@ -546,6 +609,7 @@ def main():
         print(out)
         notif_msg = (out.splitlines()[-1] if out else "Tamamlandi").replace('"', "'").replace("\\", "")
 
+    role_tag = ROLES[role_key]["tag"]
     post_hashes, _ = scan_workspace(cwd, include_csv)
     prev_turns = 0 if (send_full_repo and (use_new_tab or not state or state.get("cwd") != cwd)) else (state.get("turns", 0) if state else 0)
     prev_chars = 0 if prev_turns == 0 else (state.get("total_chars", 0) if state else 0)
@@ -557,13 +621,13 @@ def main():
             "role": role_tag,
             "cwd": cwd,
             "turns": prev_turns + 1,
-            "total_chars": prev_chars + len(full_prompt) + len(answer),
+            "total_chars": prev_chars + plen + len(answer),
             "include": include_csv,
             "file_hashes": merged_hashes,
             "updated_at": time.time(),
         }, sf)
 
-    subprocess.run(["osascript", "-e", f'display notification "{notif_msg}" with title "Mimar v2.1"'], check=False)
+    subprocess.run(["osascript", "-e", f'display notification "{notif_msg}" with title "Mimar v2.2"'], check=False)
     subprocess.run(["afplay", "/System/Library/Sounds/Pop.aiff"], check=False)
     sys.exit(rc)
 
