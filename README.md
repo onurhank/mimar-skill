@@ -10,7 +10,7 @@ Delegates heavy multi-file coding, architecture, and debugging tasks from local 
 
 ## Installation (Claude Code, Antigravity, Codex, Cursor)
 
-    npx skills add YOUR_GITHUB_USERNAME/mimar-skill -g
+    npx skills add onurhank/mimar-skill -g
 
 ## Usage
 - **Claude Code:** `/mimar add geometric mean and unit tests`
