@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
-import argparse, glob, json, os, shutil, subprocess, sys, time
+import argparse, fnmatch, glob, hashlib, json, os, shutil, subprocess, sys, time
+from pathlib import PurePosixPath
 
 FENCE = chr(96) * 3
+MARKER = "<<<SOTA_" + "DONE>>>"
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = "/tmp/mimar_sessions"
 ENV = os.environ.copy()
 ENV["LC_CTYPE"] = "UTF-8"
 nvm_bins = sorted(glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin")), reverse=True)
 extra_paths = nvm_bins + ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")]
 ENV["PATH"] = ":".join(extra_paths) + ":" + ENV.get("PATH", "")
 
-STAMP_JS = "window.name = 'SOTA_TAB'; if (!document.title.startsWith('🤖')) document.title = '🤖 [SOTA] ' + document.title; 'OK';"
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".cache", "data", "work"}
+SKIP_FILES = {"AI_PLAN.md", "AI_REVIEW.md", "HANDOFF.md"}
+SKIP_EXTS = {".log", ".csv", ".tsv", ".nii", ".gz", ".mgz", ".dcm", ".pyc", ".png", ".jpg", ".jpeg", ".pdf", ".zip", ".tar", ".db", ".sqlite"}
+
+ROLES = {
+    "deep":   {"tag": "MIMAR_DEEP",   "badge": "🤖 [MIMAR-DEEP] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat", "cmd_enter": True},
+    "fast":   {"tag": "MIMAR_FAST",   "badge": "⚡ [MIMAR-FAST] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat", "cmd_enter": True},
+    "gemini": {"tag": "MIMAR_GEMINI", "badge": "🧠 [MIMAR-GEMINI] ", "domain": "gemini.google.com",   "url": "https://gemini.google.com/app",               "cmd_enter": False},
+    "gpt":    {"tag": "MIMAR_GPT",    "badge": "⚖️ [MIMAR-GPT] ",    "domain": "chatgpt.com",         "url": "https://chatgpt.com/",                        "cmd_enter": False},
+}
 
 FOCUS_JS = """
 (function() {
   const els = [
-    ...document.querySelectorAll('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea'),
+    ...document.querySelectorAll('#prompt-textarea, ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea'),
     ...document.querySelectorAll('rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [contenteditable="true"]')
   ].filter(el => { const r = el.getBoundingClientRect(); return r.width > 80 && r.height > 12; });
   if (!els.length) return 'NO_INPUT';
@@ -40,21 +52,96 @@ GET_BLOCKS_JS = """
 })()
 """
 
+def matches_include(rel, include_csv):
+    if not include_csv:
+        return True
+    p = PurePosixPath(rel)
+    for raw_pat in include_csv.split(","):
+        pat = raw_pat.strip()
+        if not pat:
+            continue
+        if p.match(pat) or fnmatch.fnmatch(rel, pat) or rel == pat or rel.startswith(pat.rstrip("/") + "/"):
+            return True
+        if "**/" in pat and p.match(pat.replace("**/", "")):
+            return True
+    return False
+
+def scan_workspace(cwd, include_csv=""):
+    hashes, contents = {}, {}
+    candidates = []
+    git_res = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard"], cwd=cwd, capture_output=True, text=True, env=ENV)
+    if git_res.returncode == 0:
+        candidates = [line.strip() for line in git_res.stdout.splitlines() if line.strip()]
+    else:
+        for root, dirs, files in os.walk(cwd):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for fn in files:
+                full = os.path.join(root, fn)
+                candidates.append(os.path.relpath(full, cwd).replace(os.sep, "/"))
+
+    for rel in candidates:
+        base = os.path.basename(rel)
+        if base in SKIP_FILES or base.startswith("repomix-output.") or any(rel.lower().endswith(ext) for ext in SKIP_EXTS):
+            continue
+        if any(part in SKIP_DIRS for part in rel.split("/")):
+            continue
+        if not matches_include(rel, include_csv):
+            continue
+        full = os.path.join(cwd, rel)
+        if not os.path.isfile(full):
+            continue
+        try:
+            if os.path.getsize(full) > 300_000:
+                continue
+            with open(full, "rb") as bf:
+                raw = bf.read()
+            if b"\x00" in raw[:4096]:
+                continue
+            txt = raw.decode("utf-8", errors="replace")
+            hashes[rel] = hashlib.sha256(raw).hexdigest()
+            contents[rel] = txt
+        except Exception:
+            continue
+    return hashes, contents
+
+def make_check_osa(browser):
+    return f'''
+on run argv
+  set targetDomain to item 1 of argv
+  set roleTag to item 2 of argv
+  tell application "{browser}"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if URL of t contains targetDomain then
+          set wname to execute t javascript "window.name || ''"
+          if wname is roleTag then return "FOUND"
+          if (roleTag is "MIMAR_DEEP") and (wname is "SOTA_TAB") then
+            execute t javascript "window.name = 'MIMAR_DEEP'; 'OK';"
+            return "FOUND"
+          end if
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "NONE"
+end run
+'''
+
 def make_ensure_osa(browser):
     return f'''
 on run argv
   set targetDomain to item 1 of argv
   set startUrl to item 2 of argv
-  set forceNew to item 3 of argv
+  set roleTag to item 3 of argv
+  set badgeTxt to item 4 of argv
+  set forceNew to item 5 of argv
   tell application "{browser}"
-    if (count of windows) is 0 then
-      make new window
-    end if
+    if (count of windows) is 0 then make new window
     if forceNew is "1" then
       repeat with w in windows
         repeat with t in tabs of w
           if URL of t contains targetDomain then
-            execute t javascript "if (window.name === 'SOTA_TAB') window.name = ''; 'OK';"
+            execute t javascript "if (window.name === '" & roleTag & "' || window.name === 'SOTA_TAB') window.name = ''; 'OK';"
           end if
         end repeat
       end repeat
@@ -62,18 +149,21 @@ on run argv
       repeat with w in windows
         repeat with t in tabs of w
           if URL of t contains targetDomain then
-            set tag to execute t javascript "(window.name === 'SOTA_TAB') ? '1' : '0'"
-            if tag is "1" then
-              return "EXISTING"
-            end if
+            set wname to execute t javascript "window.name || ''"
+            if wname is roleTag then return "EXISTING"
           end if
         end repeat
       end repeat
       repeat with w in windows
         repeat with t in tabs of w
-          if (URL of t contains "aistudio.google.com/prompts/new_chat") or (URL of t is "https://gemini.google.com/app") then
-            execute t javascript "window.name = 'SOTA_TAB'; if (!document.title.startsWith('🤖')) document.title = '🤖 [SOTA] ' + document.title; 'OK';"
-            return "CLAIMED"
+          if (URL of t contains "aistudio.google.com/prompts/new_chat") or (URL of t is "https://gemini.google.com/app") or (URL of t is "https://chatgpt.com/") then
+            if URL of t contains targetDomain then
+              set wname to execute t javascript "window.name || ''"
+              if wname is "" then
+                execute t javascript "window.name = '" & roleTag & "'; document.title = '" & badgeTxt & "' + document.title; 'OK';"
+                return "CLAIMED"
+              end if
+            end if
           end if
         end repeat
       end repeat
@@ -88,11 +178,12 @@ on run argv
 end run
 '''
 
-def make_sota_tab_osa(browser):
+def make_role_tab_osa(browser):
     return f'''
 on run argv
   set targetDomain to item 1 of argv
-  set bringFront to item 2 of argv
+  set roleTag to item 2 of argv
+  set bringFront to item 3 of argv
   set jsCode to system attribute "SOTA_JS"
   tell application "{browser}"
     repeat with w in windows
@@ -100,18 +191,15 @@ on run argv
       repeat with t in tabs of w
         set tabIdx to tabIdx + 1
         if URL of t contains targetDomain then
-          set tag to execute t javascript "(window.name === 'SOTA_TAB') ? '1' : '0'"
-          if tag is "1" then
+          set wname to execute t javascript "window.name || ''"
+          if wname is roleTag then
             if bringFront is "1" then
               set active tab index of w to tabIdx
               set index of w to 1
               activate
             end if
-            if jsCode is "" then
-              return "FOUND"
-            else
-              return execute t javascript jsCode
-            end if
+            if jsCode is "" then return "FOUND"
+            return execute t javascript jsCode
           end if
         end if
       end repeat
@@ -129,9 +217,7 @@ on run argv
   tell application "{browser}"
     if (count of windows) is 0 then return "__NO_WIN__"
     set t to active tab of window 1
-    if URL of t contains targetDomain then
-      return execute t javascript jsCode
-    end if
+    if URL of t contains targetDomain then return execute t javascript jsCode
     return "__LOADING__"
   end tell
 end run
@@ -149,70 +235,189 @@ def osa(script, args=None, js=""):
         raise RuntimeError(err)
     return res.stdout.strip()
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("-g", "--gemini", action="store_true", help="gemini.google.com kullan")
-    p.add_argument("-f", "--followup", action="store_true", help="Repomix olmadan ayni 🤖 [SOTA] sekmesinde devam et")
-    p.add_argument("--new", action="store_true", help="Yeni temiz bir 🤖 [SOTA] sekmesi ac")
-    p.add_argument("-i", "--include", default="", help="Belirli dosyalari paketle (orn: src/**/*.py)")
-    p.add_argument("-b", "--browser", default=os.environ.get("SOTA_BROWSER", "Google Chrome"))
-    p.add_argument("-t", "--timeout", type=int, default=300)
-    p.add_argument("task", nargs="+")
-    args = p.parse_args()
+def show_status():
+    print("📊 Mimar v2.0 Oturum Durumu:")
+    if os.path.isdir(STATE_DIR):
+        for fn in sorted(os.listdir(STATE_DIR)):
+            if fn.endswith(".json"):
+                with open(os.path.join(STATE_DIR, fn), "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                age_m = int((time.time() - st.get("updated_at", 0)) / 60)
+                print(f"  • {st.get('role')}: {st.get('cwd')} | Tur: {st.get('turns')}/6 | ~{st.get('total_chars', 0)//4} token | {age_m} dk once")
+    else:
+        print("  • Aktif kayitli oturum yok.")
+    cwd = os.path.realpath(os.getcwd())
+    bfile = os.path.join("/tmp/mimar_backups", hashlib.md5(cwd.encode("utf-8")).hexdigest()[:12] + ".json")
+    print(f"  • Bu klasor icin Undo yedegi: {'VAR (mimar --undo hazir)' if os.path.exists(bfile) else 'YOK'}")
+    sys.exit(0)
 
-    domain = "gemini.google.com" if args.gemini else "aistudio.google.com"
-    start_url = "https://gemini.google.com/app" if args.gemini else "https://aistudio.google.com/prompts/new_chat"
-    task_str = " ".join(args.task)
-
-    header = (
+def build_prompt(mode, task_str, payload_section):
+    sig_rule = "COK ONEMLI BITIS SINYALI: Yukaridaki kod blogunun EN SON SATIRINA bitisik ve bosluksuz olarak <<<SOTA_ ve hemen ardindan DONE>>> kelimelerini birlestirerek yaz.\n\n"
+    if mode == "review":
+        return (
+            "Sen bas yazilim denetcisi, algoritma ve bilimsel kod hakemisin. DOSYA DEGISIKLIK YAMASI URETME.\n"
+            "Ekteki kodlari derinlemesine incele: gizli buglar, edge-case'ler, matematiksel/istatistiksel mantik hatalari, veri sizintisi ve mimari riskleri bul.\n"
+            f"Tum inceleme raporunu (dosya:satir referanslari ve cozum onerileriyle) TEK BIR {FENCE}text kod blogu icinde yaz.\n"
+            + sig_rule + f"DENETIM ODAK NOKTASI:\n{task_str}\n" + payload_section
+        )
+    if mode == "plan":
+        return (
+            "Sen bas sistem mimarisin. Henuz dogrudan SEARCH/REPLACE yamasi URETME; yerel ajanimin adim adim uygulayabilecegi net, eksiksiz bir mimari uygulama plani (dosya yollarina gore) cikar.\n"
+            f"Tum mimari plani TEK BIR {FENCE}text kod blogu icinde yaz.\n"
+            + sig_rule + f"MIMARI HEDEF:\n{task_str}\n" + payload_section
+        )
+    return (
         "Sen bas mimar ve kidemli yazilim muhendisisin. Gorevi eksiksiz coz, tembel kisaltma yapma.\n"
         f"CIKTI FORMATI KURALI: Tum dosya degisikliklerini TEK BIR {FENCE}text kod blogu icinde SADECE su yapiyla ver:\n\n"
         f"{FENCE}text\n"
         "<<<FILE: goreceli/dosya/yolu.py>>>\n"
-        "<<<<<<< SEARCH\nmevcut satirlar\n=======\nyeni satirlar\n>>>>>>> REPLACE\n"
+        "<<<<<<< SEARCH\nmevcut satirlar (girintileriyle birebir ayni, benzersiz baglamla)\n=======\nyeni satirlar\n>>>>>>> REPLACE\n"
         "<<<END>>>\n\n"
         "<<<NEW_FILE: goreceli/yeni_dosya.py>>>\nyeni dosyanin tam kodu\n<<<END>>>\n"
         f"{FENCE}\n\n"
-        "COK ONEMLI BITIS SINYALI: Yukaridaki kod blogunun EN SON SATIRINA bitisik ve bosluksuz olarak <<<SOTA_ ve hemen ardindan DONE>>> kelimelerini birlestirerek yaz.\n\n"
-        f"YAPILACAK GOREV:\n{task_str}\n"
+        + sig_rule + f"YAPILACAK GOREV:\n{task_str}\n" + payload_section
     )
 
-    if args.followup and not args.new:
-        full_prompt = header
+def strip_marker_and_fence(ans):
+    lines = [l for l in ans.splitlines() if MARKER not in l]
+    if lines and lines[0].strip().startswith(FENCE):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == FENCE:
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+def main():
+    p = argparse.ArgumentParser(description="Mimar v2.0 — macOS Web SOTA Orchestrator")
+    p.add_argument("--fast", action="store_true", help="AI Studio hizli sekmesini (MIMAR_FAST) kullan")
+    p.add_argument("-g", "--gemini", "--deep", dest="gemini", action="store_true", help="gemini.google.com (Deep Think) kullan")
+    p.add_argument("-c", "--gpt", dest="gpt", action="store_true", help="chatgpt.com (Hakem / 2. Goz) kullan")
+    p.add_argument("--review", action="store_true", help="Salt-okunur SOTA bug/mimari denetim raporu uret")
+    p.add_argument("--plan", action="store_true", help="Salt-okunur SOTA mimari plan (AI_PLAN.md) uret")
+    p.add_argument("--undo", action="store_true", help="Bu klasordeki son Mimar yamasini geri al")
+    p.add_argument("--status", action="store_true", help="Aktif SOTA oturumlarini ve Undo durumunu goster")
+    p.add_argument("-f", "--followup", action="store_true", help="Ayni sekmede devam etmeye zorla")
+    p.add_argument("--new", action="store_true", help="Yeni temiz sekme acmaya zorla")
+    p.add_argument("--changed", action="store_true", help="Sadece git uzerinde degismis dosyalari paketle")
+    p.add_argument("-i", "--include", default="", help="Sadece belirli dosyalari paketle (orn: src/**/*.py)")
+    p.add_argument("-b", "--browser", default=os.environ.get("SOTA_BROWSER", "Google Chrome"))
+    p.add_argument("-t", "--timeout", type=int, default=360)
+    p.add_argument("task", nargs="*")
+    args = p.parse_args()
+
+    if args.undo:
+        sys.exit(subprocess.call([sys.executable, os.path.join(SCRIPT_DIR, "sota-apply.py"), "--undo"]))
+    if args.status:
+        show_status()
+    if not args.task:
+        p.print_help()
+        sys.exit(1)
+
+    role_key = "gpt" if args.gpt else ("gemini" if args.gemini else ("fast" if args.fast else "deep"))
+    rcfg = ROLES[role_key]
+    role_tag, badge, domain, start_url = rcfg["tag"], rcfg["badge"], rcfg["domain"], rcfg["url"]
+    mode = "review" if args.review else ("plan" if args.plan else "code")
+    cwd = os.path.realpath(os.getcwd())
+    task_str = " ".join(args.task)
+
+    include_csv = args.include
+    if args.changed and not include_csv:
+        gr = subprocess.run(["git", "diff", "--name-only", "HEAD"], cwd=cwd, capture_output=True, text=True, env=ENV)
+        ut = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=cwd, capture_output=True, text=True, env=ENV)
+        cfiles = [x.strip() for x in (gr.stdout + "\n" + ut.stdout).splitlines() if x.strip()]
+        if cfiles:
+            include_csv = ",".join(cfiles)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    state_file = os.path.join(STATE_DIR, f"{role_tag}.json")
+    state = None
+    if os.path.exists(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8") as sf:
+                state = json.load(sf)
+        except Exception:
+            state = None
+
+    check_osa = make_check_osa(args.browser)
+    tab_exists = (osa(check_osa, [domain, role_tag]) == "FOUND")
+    curr_hashes, curr_contents = scan_workspace(cwd, include_csv)
+
+    use_new_tab = False
+    send_full_repo = True
+    delta_payload = ""
+
+    if args.new:
+        use_new_tab = True
+    elif not tab_exists:
+        use_new_tab = False
+        send_full_repo = True
+    elif args.followup:
+        send_full_repo = False
+    elif not state or state.get("cwd") != cwd:
+        print("🔄 Proje klasoru degisti -> Otomatik temiz SOTA sekmesi aciliyor...")
+        use_new_tab = True
+    elif state.get("turns", 0) >= 6 or state.get("total_chars", 0) >= 900_000 or (time.time() - state.get("updated_at", 0)) > 14400:
+        print("🔄 Oturum tazeleniyor (6 tur / ~250K token doldu, context rot onleniyor) -> Yeni sekme aciliyor...")
+        use_new_tab = True
     else:
+        prev_hashes = state.get("file_hashes", {})
+        changed = [f for f, h in curr_hashes.items() if prev_hashes.get(f) != h]
+        deleted = [f for f in prev_hashes if f not in curr_hashes and matches_include(f, include_csv)]
+        delta_chars = sum(len(curr_contents[f]) for f in changed)
+        if len(changed) > 12 or delta_chars > 150_000:
+            print("🔄 Cok sayida dosya degismis -> Temiz sekmede tam paket gonderiliyor...")
+            use_new_tab = True
+        else:
+            send_full_repo = False
+            if changed or deleted:
+                print(f"⚡ Akilli Oturum (Tur {state.get('turns', 1)+1}/6): Sadece degisen {len(changed)} dosya Delta Sync ile ekleniyor...")
+                parts = ["\n=== SON TURDAN BERI YERELDE DEGISEN DOSYALARIN GUNCEL TAM ICERIGI (DELTA SYNC) ==="]
+                if deleted:
+                    parts.append("Silinen dosyalar: " + ", ".join(deleted))
+                for cf in changed:
+                    parts.append(f'<file path="{cf}">\n{curr_contents[cf]}\n</file>')
+                delta_payload = "\n".join(parts)
+            else:
+                print(f"⚡ Akilli Oturum (Tur {state.get('turns', 1)+1}/6): Yerel kod senkron, sadece yeni gorev gonderiliyor...")
+
+    if send_full_repo:
         print("📦 Proje paketleniyor (repomix)...")
         rbin = shutil.which("repomix", path=ENV["PATH"])
         base = [rbin] if rbin else ["npx", "--yes", "repomix"]
-        cmd = base + ["--stdout", "--quiet", "--ignore", "AI_PLAN.md,HANDOFF.md,repomix-output.*,**/*.log"]
-        if args.include:
-            cmd += ["--include", args.include]
+        cmd = base + ["--stdout", "--quiet", "--ignore", "AI_PLAN.md,AI_REVIEW.md,HANDOFF.md,repomix-output.*,**/*.log"]
+        if include_csv:
+            cmd += ["--include", include_csv]
         repo_xml = subprocess.check_output(cmd, env=ENV).decode("utf-8", errors="replace")
-        full_prompt = header + "\n=== PROJE KOD TABANI ===\n" + repo_xml
+        payload_section = "\n=== PROJE KOD TABANI ===\n" + repo_xml
+    else:
+        payload_section = delta_payload
+
+    full_prompt = build_prompt(mode, task_str, payload_section)
 
     old_clip = subprocess.check_output(["pbpaste"], env=ENV)
     subprocess.run(["pbcopy"], input=full_prompt.encode("utf-8"), env=ENV, check=True)
     front_app = osa('tell application "System Events" to get name of first application process whose frontmost is true')
 
     ensure_osa = make_ensure_osa(args.browser)
-    tab_osa = make_sota_tab_osa(args.browser)
+    role_tab_osa = make_role_tab_osa(args.browser)
     active_osa = make_active_tab_osa(args.browser)
 
-    state = osa(ensure_osa, [domain, start_url, "1" if args.new else "0"])
-    if state == "CREATED":
-        print(f"🌐 Yeni ozel 🤖 [SOTA] sekmesi acildi ({domain}), yuklenmesi bekleniyor...")
+    tstate = osa(ensure_osa, [domain, start_url, role_tag, badge, "1" if use_new_tab else "0"])
+    if tstate == "CREATED":
+        print(f"🌐 Yeni {badge.strip()} sekmesi acildi ({domain}), yuklenmesi bekleniyor...")
+        stamp_js = f"window.name = '{role_tag}'; document.title = '{badge}' + document.title; 'OK';"
         for _ in range(25):
             time.sleep(1.0)
             if osa(active_osa, [domain], FOCUS_JS) == "FOCUSED":
-                osa(active_osa, [domain], STAMP_JS)
+                osa(active_osa, [domain], stamp_js)
                 break
 
-    before_raw = osa(tab_osa, [domain, "1"], GET_BLOCKS_JS)
+    before_raw = osa(role_tab_osa, [domain, role_tag, "1"], GET_BLOCKS_JS)
     before_set = set(json.loads(before_raw)) if before_raw.startswith("[") else set()
 
     time.sleep(0.35)
-    if osa(tab_osa, [domain, "1"], FOCUS_JS) != "FOCUSED":
+    if osa(role_tab_osa, [domain, role_tag, "1"], FOCUS_JS) != "FOCUSED":
         subprocess.run(["pbcopy"], input=old_clip, env=ENV)
-        print(f"❌ 🤖 [SOTA] sekmesinde mesaj kutusu bulunamadi.")
+        print(f"❌ {badge.strip()} sekmesinde mesaj kutusu bulunamadi (giris yapilmis mi kontrol edin).")
         sys.exit(1)
 
     time.sleep(0.25)
@@ -223,13 +428,14 @@ def main():
       keystroke "v" using command down
     end tell
     ''')
-    time.sleep(1.4)
-    osa(tab_osa, [domain, "1"], FOCUS_JS)
-    time.sleep(0.2)
-    send_key = 'key code 36' if args.gemini else 'key code 36 using command down'
+    wait_paste = 1.4 if len(full_prompt) > 25000 else 0.55
+    time.sleep(wait_paste)
+    osa(role_tab_osa, [domain, role_tag, "1"], FOCUS_JS)
+    time.sleep(0.15)
+    send_key = 'key code 36 using command down' if rcfg["cmd_enter"] else 'key code 36'
     osa(f'tell application "System Events" to {send_key}')
 
-    time.sleep(0.5)
+    time.sleep(0.45)
     subprocess.run(["pbcopy"], input=old_clip, env=ENV)
     if front_app and front_app != args.browser:
         try:
@@ -237,19 +443,19 @@ def main():
         except Exception:
             pass
 
-    print(f"⏳ Istek 🤖 [SOTA] ({domain}) sekmesine gonderildi! Cevap bekleniyor...")
+    print(f"⏳ Gorev {badge.strip()} ({domain}) sekmesine iletildi. SOTA yaniti bekleniyor...")
     deadline = time.time() + args.timeout
     answer = None
     while time.time() < deadline:
         time.sleep(1.5)
-        raw = osa(tab_osa, [domain, "0"], GET_BLOCKS_JS)
+        raw = osa(role_tab_osa, [domain, role_tag, "0"], GET_BLOCKS_JS)
         if not raw.startswith("["):
             continue
         blocks = json.loads(raw)
         new_blocks = [b for b in blocks if b not in before_set]
         if new_blocks:
             time.sleep(0.6)
-            raw2 = osa(tab_osa, [domain, "0"], GET_BLOCKS_JS)
+            raw2 = osa(role_tab_osa, [domain, role_tag, "0"], GET_BLOCKS_JS)
             blocks2 = json.loads(raw2) if raw2.startswith("[") else blocks
             new_blocks2 = [b for b in blocks2 if b not in before_set]
             answer = (new_blocks2 or new_blocks)[-1]
@@ -259,13 +465,43 @@ def main():
         print("⚠️ Sure doldu (timeout), cevap henuz tamamlanmadi.")
         sys.exit(1)
 
-    print("⚡ SOTA cevabi geldi! Dosyalara uygulaniyor...")
-    ap = subprocess.run([os.path.join(SCRIPT_DIR, "sota-apply.py"), "--stdin"], input=answer, text=True, capture_output=True, env=ENV)
-    out = (ap.stdout + ap.stderr).strip()
-    print(out)
-    last_line = (out.splitlines()[-1] if out else "Tamamlandi").replace('"', "'").replace("\\", "")
-    subprocess.run(["osascript", "-e", f'display notification "{last_line}" with title "SOTA Carbon Skill"'], check=False)
+    rc = 0
+    if mode in ("review", "plan"):
+        clean_out = strip_marker_and_fence(answer)
+        out_file = "AI_REVIEW.md" if mode == "review" else "AI_PLAN.md"
+        with open(out_file, "w", encoding="utf-8") as wf:
+            wf.write(clean_out + "\n")
+        print(f"\n📋 SOTA {mode.upper()} RAPORU ({out_file} dosyasina kaydedildi):\n")
+        print(clean_out)
+        notif_msg = f"SOTA {mode.upper()} tamamlandi ({out_file})"
+    else:
+        print("⚡ SOTA yamasi geldi, dosyalara uygulaniyor...")
+        ap = subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "sota-apply.py"), "--stdin"], input=answer, text=True, capture_output=True, env=ENV)
+        rc = ap.returncode
+        out = (ap.stdout + ap.stderr).strip()
+        print(out)
+        notif_msg = (out.splitlines()[-1] if out else "Tamamlandi").replace('"', "'").replace("\\", "")
+
+    post_hashes, _ = scan_workspace(cwd, include_csv)
+    prev_turns = 0 if (send_full_repo and (use_new_tab or not state or state.get("cwd") != cwd)) else (state.get("turns", 0) if state else 0)
+    prev_chars = 0 if prev_turns == 0 else (state.get("total_chars", 0) if state else 0)
+    merged_hashes = {} if prev_turns == 0 else dict(state.get("file_hashes", {}))
+    merged_hashes.update(post_hashes)
+
+    with open(state_file, "w", encoding="utf-8") as sf:
+        json.dump({
+            "role": role_tag,
+            "cwd": cwd,
+            "turns": prev_turns + 1,
+            "total_chars": prev_chars + len(full_prompt) + len(answer),
+            "include": include_csv,
+            "file_hashes": merged_hashes,
+            "updated_at": time.time(),
+        }, sf)
+
+    subprocess.run(["osascript", "-e", f'display notification "{notif_msg}" with title "Mimar v2.0"'], check=False)
     subprocess.run(["afplay", "/System/Library/Sounds/Pop.aiff"], check=False)
+    sys.exit(rc)
 
 if __name__ == "__main__":
     main()
