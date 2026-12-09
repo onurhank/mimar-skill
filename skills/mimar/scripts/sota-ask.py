@@ -17,10 +17,11 @@ SKIP_FILES = {"AI_PLAN.md", "AI_REVIEW.md", "HANDOFF.md"}
 SKIP_EXTS = {".log", ".csv", ".tsv", ".nii", ".gz", ".mgz", ".dcm", ".pyc", ".png", ".jpg", ".jpeg", ".pdf", ".zip", ".tar", ".db", ".sqlite"}
 
 ROLES = {
-    "deep":   {"tag": "MIMAR_DEEP",   "badge": "🤖 [MIMAR-DEEP] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat", "cmd_enter": True},
-    "fast":   {"tag": "MIMAR_FAST",   "badge": "⚡ [MIMAR-FAST] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat", "cmd_enter": True},
-    "gemini": {"tag": "MIMAR_GEMINI", "badge": "🧠 [MIMAR-GEMINI] ", "domain": "gemini.google.com",   "url": "https://gemini.google.com/app",               "cmd_enter": False},
-    "gpt":    {"tag": "MIMAR_GPT",    "badge": "⚖️ [MIMAR-GPT] ",    "domain": "chatgpt.com",         "url": "https://chatgpt.com/",                        "cmd_enter": False},
+    "deep":   {"tag": "MIMAR_DEEP",   "badge": "🤖 [MIMAR-CARBON] ", "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat?model=gemini-4-carbon",   "model_slug": "gemini-4-carbon",   "cmd_enter": True},
+    "neon":   {"tag": "MIMAR_NEON",   "badge": "💠 [MIMAR-NEON] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat?model=gemini-4-neon",     "model_slug": "gemini-4-neon",     "cmd_enter": True},
+    "fast":   {"tag": "MIMAR_FAST",   "badge": "⚡ [MIMAR-FAST] ",   "domain": "aistudio.google.com", "url": "https://aistudio.google.com/prompts/new_chat?model=gemini-4-hydrogen", "model_slug": "gemini-4-hydrogen", "cmd_enter": True},
+    "gemini": {"tag": "MIMAR_GEMINI", "badge": "🧠 [MIMAR-GEMINI] ", "domain": "gemini.google.com",   "url": "https://gemini.google.com/app",                                        "model_slug": "",                  "cmd_enter": False},
+    "gpt":    {"tag": "MIMAR_GPT",    "badge": "⚖️ [MIMAR-GPT] ",    "domain": "chatgpt.com",         "url": "https://chatgpt.com/",                                                 "model_slug": "",                  "cmd_enter": False},
 }
 
 FOCUS_JS = """
@@ -38,17 +39,48 @@ FOCUS_JS = """
 })()
 """
 
-GET_BLOCKS_JS = """
+POLL_STATUS_JS = """
 (function() {
+  let generating = false;
+  try {
+    for (const b of document.querySelectorAll('button')) {
+      const label = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('mattooltip') || '')).toLowerCase();
+      if ((label.includes('stop') || label.includes('cancel') || label.includes('durdur') || label.includes('abbrechen')) && b.offsetWidth > 0 && !b.disabled) {
+        generating = true;
+        break;
+      }
+    }
+    const scrollers = document.querySelectorAll('.virtual-scroll-container, cdk-virtual-scroll-viewport, ms-autoscroll-container, main');
+    for (const s of scrollers) {
+      if (s.scrollHeight > s.clientHeight) {
+        s.scrollTop = s.scrollHeight;
+        s.dispatchEvent(new Event('scroll'));
+      }
+    }
+    for (const d of document.querySelectorAll('div')) {
+      if (d.scrollHeight > d.clientHeight + 200) {
+        const oy = getComputedStyle(d).overflowY;
+        if (oy === 'auto' || oy === 'scroll') {
+          d.scrollTop = d.scrollHeight;
+        }
+      }
+    }
+    const turns = document.querySelectorAll('.turn-content, ms-chat-turn, [data-message-author-role]');
+    if (turns.length) {
+      turns[turns.length - 1].scrollIntoView({block: 'end'});
+    }
+    window.scrollTo(0, document.body.scrollHeight);
+  } catch (e) {}
+
   const m = '<<<SOTA_' + 'DONE>>>';
-  const out = [];
+  const blocks = [];
   for (const el of document.querySelectorAll('pre, code')) {
     const t = (el.textContent || '').trim();
     if (t.includes(m) && !t.includes('COK ONEMLI BITIS SINYALI')) {
-      out.push(t);
+      blocks.push(t);
     }
   }
-  return JSON.stringify(out);
+  return JSON.stringify({generating: generating, blocks: blocks});
 })()
 """
 
@@ -115,10 +147,6 @@ on run argv
         if URL of t contains targetDomain then
           set wname to execute t javascript "window.name || ''"
           if wname is roleTag then return "FOUND"
-          if (roleTag is "MIMAR_DEEP") and (wname is "SOTA_TAB") then
-            execute t javascript "window.name = 'MIMAR_DEEP'; 'OK';"
-            return "FOUND"
-          end if
         end if
       end repeat
     end repeat
@@ -135,13 +163,14 @@ on run argv
   set roleTag to item 3 of argv
   set badgeTxt to item 4 of argv
   set forceNew to item 5 of argv
+  set modelSlug to item 6 of argv
   tell application "{browser}"
     if (count of windows) is 0 then make new window
     if forceNew is "1" then
       repeat with w in windows
         repeat with t in tabs of w
           if URL of t contains targetDomain then
-            execute t javascript "if (window.name === '" & roleTag & "' || window.name === 'SOTA_TAB') window.name = ''; 'OK';"
+            execute t javascript "if (window.name === '" & roleTag & "') window.name = ''; 'OK';"
           end if
         end repeat
       end repeat
@@ -155,8 +184,10 @@ on run argv
         end repeat
       end repeat
       repeat with w in windows
+        set tIdx to 0
         repeat with t in tabs of w
-          if (URL of t contains "aistudio.google.com/prompts/new_chat") or (URL of t is "https://gemini.google.com/app") or (URL of t is "https://chatgpt.com/") then
+          set tIdx to tIdx + 1
+          if (URL of t is "https://gemini.google.com/app") or (URL of t is "https://chatgpt.com/") or ((URL of t contains "aistudio.google.com/prompts/new_chat") and (modelSlug is not "" and URL of t contains modelSlug)) then
             if URL of t contains targetDomain then
               set wname to execute t javascript "window.name || ''"
               if wname is "" then
@@ -236,7 +267,7 @@ def osa(script, args=None, js=""):
     return res.stdout.strip()
 
 def show_status():
-    print("📊 Mimar v2.0 Oturum Durumu:")
+    print("📊 Mimar v2.1 Oturum Durumu:")
     if os.path.isdir(STATE_DIR):
         for fn in sorted(os.listdir(STATE_DIR)):
             if fn.endswith(".json"):
@@ -287,9 +318,10 @@ def strip_marker_and_fence(ans):
     return "\n".join(lines).strip()
 
 def main():
-    p = argparse.ArgumentParser(description="Mimar v2.0 — macOS Web SOTA Orchestrator")
-    p.add_argument("--fast", action="store_true", help="AI Studio hizli sekmesini (MIMAR_FAST) kullan")
-    p.add_argument("-g", "--gemini", "--deep", dest="gemini", action="store_true", help="gemini.google.com (Deep Think) kullan")
+    p = argparse.ArgumentParser(description="Mimar v2.1 — macOS Web SOTA Orchestrator")
+    p.add_argument("--neon", action="store_true", help="AI Studio Gemini 4 Neon sekmesini kullan")
+    p.add_argument("--fast", action="store_true", help="AI Studio Gemini 4 Hydrogen (ucretsiz katman) sekmesini kullan")
+    p.add_argument("-g", "--gemini", "--deep", dest="gemini", action="store_true", help="gemini.google.com (Ultra Deep Think) kullan")
     p.add_argument("-c", "--gpt", dest="gpt", action="store_true", help="chatgpt.com (Hakem / 2. Goz) kullan")
     p.add_argument("--review", action="store_true", help="Salt-okunur SOTA bug/mimari denetim raporu uret")
     p.add_argument("--plan", action="store_true", help="Salt-okunur SOTA mimari plan (AI_PLAN.md) uret")
@@ -312,9 +344,9 @@ def main():
         p.print_help()
         sys.exit(1)
 
-    role_key = "gpt" if args.gpt else ("gemini" if args.gemini else ("fast" if args.fast else "deep"))
+    role_key = "gpt" if args.gpt else ("gemini" if args.gemini else ("neon" if args.neon else ("fast" if args.fast else "deep")))
     rcfg = ROLES[role_key]
-    role_tag, badge, domain, start_url = rcfg["tag"], rcfg["badge"], rcfg["domain"], rcfg["url"]
+    role_tag, badge, domain, start_url, model_slug = rcfg["tag"], rcfg["badge"], rcfg["domain"], rcfg["url"], rcfg["model_slug"]
     mode = "review" if args.review else ("plan" if args.plan else "code")
     cwd = os.path.realpath(os.getcwd())
     task_str = " ".join(args.task)
@@ -356,7 +388,7 @@ def main():
         print("🔄 Proje klasoru degisti -> Otomatik temiz SOTA sekmesi aciliyor...")
         use_new_tab = True
     elif state.get("turns", 0) >= 6 or state.get("total_chars", 0) >= 900_000 or (time.time() - state.get("updated_at", 0)) > 14400:
-        print("🔄 Oturum tazeleniyor (6 tur / ~250K token doldu, context rot onleniyor) -> Yeni sekme aciliyor...")
+        print("🔄 Oturum tazeleniyor (6 tur / ~250K token doldu) -> Yeni sekme aciliyor...")
         use_new_tab = True
     else:
         prev_hashes = state.get("file_hashes", {})
@@ -369,7 +401,7 @@ def main():
         else:
             send_full_repo = False
             if changed or deleted:
-                print(f"⚡ Akilli Oturum (Tur {state.get('turns', 1)+1}/6): Sadece degisen {len(changed)} dosya Delta Sync ile ekleniyor...")
+                print(f"⚡ Akilli Oturum (Tur {state.get('turns', 1)+1}/6): Degisen {len(changed)} dosya Delta Sync ile ekleniyor...")
                 parts = ["\n=== SON TURDAN BERI YERELDE DEGISEN DOSYALARIN GUNCEL TAM ICERIGI (DELTA SYNC) ==="]
                 if deleted:
                     parts.append("Silinen dosyalar: " + ", ".join(deleted))
@@ -401,9 +433,9 @@ def main():
     role_tab_osa = make_role_tab_osa(args.browser)
     active_osa = make_active_tab_osa(args.browser)
 
-    tstate = osa(ensure_osa, [domain, start_url, role_tag, badge, "1" if use_new_tab else "0"])
+    tstate = osa(ensure_osa, [domain, start_url, role_tag, badge, "1" if use_new_tab else "0", model_slug])
     if tstate == "CREATED":
-        print(f"🌐 Yeni {badge.strip()} sekmesi acildi ({domain}), yuklenmesi bekleniyor...")
+        print(f"🌐 Yeni {badge.strip()} sekmesi acildi ({start_url}), yuklenmesi bekleniyor...")
         stamp_js = f"window.name = '{role_tag}'; document.title = '{badge}' + document.title; 'OK';"
         for _ in range(25):
             time.sleep(1.0)
@@ -411,13 +443,14 @@ def main():
                 osa(active_osa, [domain], stamp_js)
                 break
 
-    before_raw = osa(role_tab_osa, [domain, role_tag, "1"], GET_BLOCKS_JS)
-    before_set = set(json.loads(before_raw)) if before_raw.startswith("[") else set()
+    before_raw = osa(role_tab_osa, [domain, role_tag, "1"], POLL_STATUS_JS)
+    before_blocks = json.loads(before_raw).get("blocks", []) if before_raw.startswith("{") else []
+    before_set = set(before_blocks)
 
     time.sleep(0.35)
     if osa(role_tab_osa, [domain, role_tag, "1"], FOCUS_JS) != "FOCUSED":
         subprocess.run(["pbcopy"], input=old_clip, env=ENV)
-        print(f"❌ {badge.strip()} sekmesinde mesaj kutusu bulunamadi (giris yapilmis mi kontrol edin).")
+        print(f"❌ {badge.strip()} sekmesinde mesaj kutusu bulunamadi.")
         sys.exit(1)
 
     time.sleep(0.25)
@@ -445,21 +478,52 @@ def main():
 
     print(f"⏳ Gorev {badge.strip()} ({domain}) sekmesine iletildi. SOTA yaniti bekleniyor...")
     deadline = time.time() + args.timeout
+    start_wait = time.time()
+    idle_polls = 0
+    last_wake = 0.0
     answer = None
+
     while time.time() < deadline:
         time.sleep(1.5)
-        raw = osa(role_tab_osa, [domain, role_tag, "0"], GET_BLOCKS_JS)
-        if not raw.startswith("["):
+        raw = osa(role_tab_osa, [domain, role_tag, "0"], POLL_STATUS_JS)
+        if not raw.startswith("{"):
             continue
-        blocks = json.loads(raw)
+        pdata = json.loads(raw)
+        is_gen = pdata.get("generating", False)
+        blocks = pdata.get("blocks", [])
         new_blocks = [b for b in blocks if b not in before_set]
+
         if new_blocks:
             time.sleep(0.6)
-            raw2 = osa(role_tab_osa, [domain, role_tag, "0"], GET_BLOCKS_JS)
-            blocks2 = json.loads(raw2) if raw2.startswith("[") else blocks
+            raw2 = osa(role_tab_osa, [domain, role_tag, "0"], POLL_STATUS_JS)
+            blocks2 = json.loads(raw2).get("blocks", blocks) if raw2.startswith("{") else blocks
             new_blocks2 = [b for b in blocks2 if b not in before_set]
             answer = (new_blocks2 or new_blocks)[-1]
             break
+
+        elapsed = time.time() - start_wait
+        if is_gen:
+            idle_polls = 0
+        elif elapsed > 8.0:
+            idle_polls += 1
+            if idle_polls >= 2 and (time.time() - last_wake) > 20.0:
+                last_wake = time.time()
+                idle_polls = 0
+                cur_front = osa('tell application "System Events" to get name of first application process whose frontmost is true')
+                osa(role_tab_osa, [domain, role_tag, "1"], POLL_STATUS_JS)
+                time.sleep(0.35)
+                raw_wake = osa(role_tab_osa, [domain, role_tag, "1"], POLL_STATUS_JS)
+                if cur_front and cur_front != args.browser:
+                    try:
+                        osa(f'tell application "{cur_front}" to activate')
+                    except Exception:
+                        pass
+                if raw_wake.startswith("{"):
+                    wblocks = json.loads(raw_wake).get("blocks", [])
+                    wnew = [b for b in wblocks if b not in before_set]
+                    if wnew:
+                        answer = wnew[-1]
+                        break
 
     if not answer:
         print("⚠️ Sure doldu (timeout), cevap henuz tamamlanmadi.")
@@ -499,7 +563,7 @@ def main():
             "updated_at": time.time(),
         }, sf)
 
-    subprocess.run(["osascript", "-e", f'display notification "{notif_msg}" with title "Mimar v2.0"'], check=False)
+    subprocess.run(["osascript", "-e", f'display notification "{notif_msg}" with title "Mimar v2.1"'], check=False)
     subprocess.run(["afplay", "/System/Library/Sounds/Pop.aiff"], check=False)
     sys.exit(rc)
 
